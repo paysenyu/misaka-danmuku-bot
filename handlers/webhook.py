@@ -8,7 +8,7 @@ from typing import Dict, Any, Optional, List
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from telegram import Bot
-from config import ConfigManager
+from config import API_TIMEOUT, ConfigManager
 from handlers.import_url import search_video_by_keyword
 from utils.tmdb_api import get_tmdb_media_details, search_tv_series_by_name_year, validate_tv_series_match
 from utils.api import call_danmaku_api
@@ -1499,6 +1499,23 @@ class WebhookHandler:
         except Exception as e:
             logger.error(f"❌ 刷新电影时发生错误 (源ID: {source_id}): {e}", exc_info=True)
     
+    async def _submit_episode_import(self, params: dict, task_ids: List[str]) -> dict:
+        """同一 API Key 的搜索互斥。只等上一集调度结束，不等弹幕下载。"""
+        if task_ids:
+            previous = task_ids[-1]
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + API_TIMEOUT
+            while True:
+                result = await asyncio.to_thread(call_danmaku_api, "GET", f"/tasks/{previous}")
+                status = (result.get("data") or {}).get("status")
+                if status in {"已完成", "失败", "已取消", "超时", "completed", "failed", "cancelled"}:
+                    break
+                if loop.time() >= deadline:
+                    raise TimeoutError(f"上一集调度任务 {previous} 状态未确认，未提交下一集")
+                await asyncio.sleep(1)
+
+        return await asyncio.to_thread(call_danmaku_api, "POST", "/import/auto", params=params)
+
     async def _import_episodes_by_provider(self, provider_id: str, provider_type: str, season: int, episodes: list, series_name: str = None, converted_info: Dict[str, Any] = None):
         """根据provider类型导入指定集数
         
@@ -1635,11 +1652,7 @@ class WebhookHandler:
                 
                 # 调用导入API
                 try:
-                    response = call_danmaku_api(
-                        method="POST",
-                        endpoint="/import/auto",
-                        params=import_params
-                    )
+                    response = await self._submit_episode_import(import_params, task_ids)
                     
                     # 添加详细的API响应日志
                     logger.info(f"🔍 /import/auto API响应: {response}")
@@ -1999,11 +2012,7 @@ class WebhookHandler:
                     logger.info(f"🚀 开始导入单集: {provider_type.upper()} {provider_id} S{season_num:02d}E{episode:02d}")
                     
                     # 调用导入API
-                    response = call_danmaku_api(
-                        method="POST",
-                        endpoint="/import/auto",
-                        params=import_params
-                    )
+                    response = await self._submit_episode_import(import_params, all_task_ids)
                     
                     imported_episodes.append((provider_id, provider_type, season_num, episode, episode_series_name))
                     
